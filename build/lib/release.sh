@@ -23,6 +23,20 @@
 # lib/releaselib.sh for ::release::-related functionality.
 ###############################################################################
 
+# 中文导读：
+# 本文件不是编译器，也不负责把 Go 源码编译成二进制。它假定 make cross 等步骤已经
+# 把各平台二进制放入 LOCAL_OUTPUT_BINPATH，然后完成“发布物组装”工作：
+#   1. 将源码、客户端、节点端、服务端、测试和部署清单复制到临时目录；
+#   2. 为 kube-apiserver 等服务端程序构建并导出容器镜像；
+#   3. 将整理后的目录压缩成可分发的 tar.gz 文件。
+#
+# 主要数据流：
+#   编译输出目录 -> RELEASE_STAGE（整理区）-> RELEASE_TARS / RELEASE_IMAGES（成品区）
+#
+# 函数名统一放在 kube::release:: 命名空间中。本文件是函数库，通常由
+# build/release.sh、build/package-tarballs.sh 或 build/release-images.sh source 后调用，
+# 而不是由用户直接执行。
+
 # This is where the final release artifacts are created locally
 readonly RELEASE_STAGE="${LOCAL_OUTPUT_ROOT}/release-stage"
 readonly RELEASE_TARS="${LOCAL_OUTPUT_ROOT}/release-tars"
@@ -33,6 +47,7 @@ KUBE_BUILD_PULL_LATEST_IMAGES=${KUBE_BUILD_PULL_LATEST_IMAGES:-y}
 
 # ---------------------------------------------------------------------------
 # Build final release artifacts
+# 删除编辑器产生的备份文件和 macOS .DS* 文件，避免把无关文件带进发布包。
 function kube::release::clean_cruft() {
   # Clean out cruft
   find "${RELEASE_STAGE}" -name '*~' -exec rm {} \;
@@ -41,6 +56,9 @@ function kube::release::clean_cruft() {
 }
 
 function kube::release::package_tarballs() {
+  # 总调度函数。先清空旧产物，再分阶段并行打包。
+  # 行尾的 & 表示后台并行执行；wait-for-jobs 会等待本阶段全部任务完成，
+  # 任意后台任务失败都会中止后续阶段。
   # Clean out any old releases
   rm -rf "${RELEASE_STAGE}" "${RELEASE_TARS}" "${RELEASE_IMAGES}"
   mkdir -p "${RELEASE_TARS}"
@@ -60,6 +78,8 @@ function kube::release::package_tarballs() {
 }
 
 # Package the source code we built, for compliance/licensing/audit/yadda.
+# 生成源码发布包。Git 工作区干净时使用 git archive，确保只包含已提交文件；
+# 工作区不干净时从当前目录打包，但排除输出、Git 元数据和本地配置目录。
 function kube::release::package_src_tarball() {
   local -r src_tarball="${RELEASE_TARS}/kubernetes-src.tar.gz"
   kube::log::status "Building tarball: src"
@@ -80,6 +100,8 @@ function kube::release::package_src_tarball() {
 
 # Package up all of the cross compiled clients. Over time this should grow into
 # a full SDK
+# 为每个已编译平台分别生成客户端包，例如 kubernetes-client-linux-amd64.tar.gz。
+# KUBE_CLIENT_BINARIES 等数组在其他构建库中定义，列出该类发布包应包含的程序。
 function kube::release::package_client_tarballs() {
   # Find all of the built client binaries
   local long_platforms=("${LOCAL_OUTPUT_BINPATH}"/*/*)
@@ -104,6 +126,8 @@ function kube::release::package_client_tarballs() {
         client_bins=("${KUBE_CLIENT_BINARIES_WIN[@]}")
       fi
 
+      # Bash 数组替换 ${array[@]/#/prefix} 会给数组中的每个文件名添加相同路径前缀，
+      # 从而一次 cp 对应平台的所有客户端二进制。
       # This fancy expression will expand to prepend a path
       # (${LOCAL_OUTPUT_BINPATH}/${platform}/) to every item in the
       # client_bins array.
@@ -122,6 +146,8 @@ function kube::release::package_client_tarballs() {
 }
 
 # Package up all of the node binaries
+# 为 KUBE_NODE_PLATFORMS 中的每个平台生成节点包。节点包不仅包含 kubelet、
+# kube-proxy 等节点程序，也附带 kubectl 等客户端工具，便于在节点上排障。
 function kube::release::package_node_tarballs() {
   local platform
   for platform in "${KUBE_NODE_PLATFORMS[@]}"; do
@@ -172,9 +198,12 @@ function kube::release::package_node_tarballs() {
 }
 
 # Package up all of the server binaries in docker images
+# 为每个服务端目标平台构建容器镜像。这里先把二进制放进 staging 目录，
+# 再交给 create_docker_images_for_server 逐个构建并导出镜像 tar。
 function kube::release::build_server_images() {
   kube::util::ensure-docker-buildx
 
+  # 排除数组第一个元素 kube-log-runner；它是镜像内的日志包装器，不单独发布为服务镜像。
   # exclude kube-log-runner
   local wrapped_binaries
   wrapped_binaries=("${KUBE_SERVER_IMAGE_BINARIES[@]:1}")
@@ -205,6 +234,8 @@ function kube::release::build_server_images() {
 }
 
 # Package up all of the server binaries
+# 先构建服务端容器镜像，再为每个平台生成 server tar.gz。服务端包同时包含
+# 服务端二进制、客户端排障工具、许可证、源码包、版本文件及镜像归档。
 function kube::release::package_server_tarballs() {
   kube::release::build_server_images
   local platform
@@ -252,6 +283,7 @@ function kube::release::package_server_tarballs() {
 }
 
 function kube::release::md5() {
+  # 兼容不同操作系统：macOS 常提供 md5，Linux 通常提供 md5sum。
   if which md5 >/dev/null 2>&1; then
     md5 -q "$1"
   else
@@ -260,6 +292,7 @@ function kube::release::md5() {
 }
 
 function kube::release::sha1() {
+  # 同样兼容 Linux 的 sha1sum 与 macOS 的 shasum。
   if which sha1sum >/dev/null 2>&1; then
     sha1sum "$1" | awk '{ print $1 }'
   else
@@ -268,6 +301,8 @@ function kube::release::sha1() {
 }
 
 function kube::release::build_conformance_image() {
+  # 构建 Kubernetes 一致性测试镜像；如果传入保存目录则将镜像导出为 tar，
+  # 最后删除本机 Docker 中的临时镜像，避免长期占用空间。
   local -r arch="$1"
   local -r registry="$2"
   local -r version="$3"
@@ -289,7 +324,11 @@ function kube::release::build_conformance_image() {
 # Args:
 #  $1 - binary_dir, the directory to save the tared images to.
 #  $2 - arch, architecture for which we are building docker images.
+# 为某个 CPU 架构的每个服务端二进制分别构建镜像，例如 kube-apiserver-amd64。
+# 参数 $1 是已整理好的二进制目录，$2 是 amd64、arm64 等架构名。
 function kube::release::create_docker_images_for_server() {
+  # 括号 (...) 创建子 shell。函数内修改变量或环境后，退出括号即恢复，
+  # 避免不同平台/镜像构建任务互相污染。
   # Create a sub-shell so that we don't pollute the outer environment
   (
     local binary_dir
@@ -306,6 +345,7 @@ function kube::release::create_docker_images_for_server() {
     # We can use KUBE_DOCKER_REGISTRY to include an extra registry in the docker archive.
     # If we use KUBE_DOCKER_REGISTRY="registry.k8s.io", then the extra tag (same) is ignored, see release_docker_image_tag below.
     local -r docker_registry="registry.k8s.io"
+    # Docker tag 不允许 '+'，因此把类似 v1.2.3+dirty 转为 v1.2.3_dirty。
     # Docker tags cannot contain '+'
     local docker_tag="${KUBE_GIT_VERSION/+/_}"
     if [[ -z "${docker_tag}" ]]; then
@@ -333,6 +373,8 @@ function kube::release::create_docker_images_for_server() {
 
     for wrappable in $binaries; do
 
+      # get_docker_wrapped_binaries 返回“二进制名,基础镜像”的列表。
+      # %% 删除第一个逗号及其后内容，## 删除最后一个逗号及其前内容。
       local binary_name=${wrappable%%,*}
       local base_image=${wrappable##*,}
       local binary_file_path="${binary_dir}/${binary_name}"
@@ -347,6 +389,7 @@ function kube::release::create_docker_images_for_server() {
 
       kube::log::status "Starting docker build for image: ${binary_name}-${arch} with base ${base_image}"
       (
+        # 每个镜像在独立后台子 shell 中构建。硬链接 ln 避免复制体积较大的二进制。
         rm -rf "${docker_build_path}"
         mkdir -p "${docker_build_path}"
         ln "${kube_log_runner_path}" "${docker_build_path}/kube-log-runner"
@@ -367,6 +410,8 @@ function kube::release::create_docker_images_for_server() {
         fi
         rm "${build_log}"
 
+        # 正式、alpha 或 beta 发布可能要求额外的仓库名/标签。docker save 同时保存
+        # 默认标签与发布标签，使导入镜像归档后两种名称都可用。
         # If we are building an official/alpha/beta release we want to keep
         # docker images and tag them appropriately.
         local -r release_docker_image_tag="${KUBE_DOCKER_REGISTRY-$docker_registry}/${binary_name}-${arch}:${KUBE_DOCKER_IMAGE_TAG-$docker_tag}"
@@ -397,6 +442,8 @@ function kube::release::create_docker_images_for_server() {
 }
 
 # This will pack kube-system manifests files for distros such as COS.
+# 收集 GCE/COS 启动控制面和 kube-system 组件所需的 manifest、addon 与辅助脚本，
+# 生成 kubernetes-manifests.tar.gz。
 function kube::release::package_kube_manifests_tarball() {
   kube::log::status "Building tarball: manifests"
 
@@ -424,6 +471,8 @@ function kube::release::package_kube_manifests_tarball() {
   if [[ -e "${KUBE_ROOT}/cluster/gce/gci/gke-internal-configure-helper.sh" ]]; then
     cp "${KUBE_ROOT}/cluster/gce/gci/gke-internal-configure-helper.sh" "${dst_dir}/"
   fi
+  # 这里用“tar 输出到管道，再由另一个 tar 解包”的方式复制目录树，
+  # 同时通过 --transform 去掉源路径前缀并保留层级结构。
   # Merge GCE-specific addons with general purpose addons.
   for d in cluster/addons cluster/gce/addons; do
     find "${KUBE_ROOT}/${d}" \( \( -name \*.yaml -o -name \*.yaml.in -o -name \*.json \) -a ! \( -name \*demo\* \) \) -print0 | "${TAR}" c --transform "s|${KUBE_ROOT#/*}/${d}||" --null -T - | "${TAR}" x -C "${dst_dir}"
@@ -436,6 +485,8 @@ function kube::release::package_kube_manifests_tarball() {
 }
 
 # Builds tarballs for each test platform containing the appropriate binaries.
+# 按平台打包测试二进制。先放入仅部分平台需要的 server 测试程序，
+# 再并行为所有 KUBE_TEST_PLATFORMS 生成 kubernetes-test-<os>-<arch>.tar.gz。
 function kube::release::package_test_platform_tarballs() {
   local platform
   rm -rf "${RELEASE_STAGE}/test"
@@ -479,6 +530,7 @@ function kube::release::package_test_platform_tarballs() {
 
 
 # This is the stuff you need to run tests from the binary distribution.
+# 先生成各平台测试二进制包，再生成不依赖具体 CPU/OS 的 portable 测试资源包。
 function kube::release::package_test_tarballs() {
   kube::release::package_test_platform_tarballs
 
@@ -508,6 +560,8 @@ function kube::release::package_test_tarballs() {
 #   - Tarballs for manifest configs that are ready to be uploaded
 #   - Examples (which may or may not still work)
 #   - The remnants of the docs/ directory
+# 生成顶层 kubernetes.tar.gz。它主要包含跨平台脚本、配置、manifest、文档和许可证；
+# 客户端与服务端二进制已拆成独立平台包，不再重复塞进这个最终汇总包。
 function kube::release::package_final_tarball() {
   kube::log::status "Building tarball: final"
 
@@ -554,6 +608,8 @@ EOF
 # Build a release tarball.  $1 is the output tar name.  $2 is the base directory
 # of the files to be packaged.  This assumes that ${2}/kubernetes is what is
 # being packaged.
+# 通用压缩函数：$1 是输出文件，$2 是包含 kubernetes/ 子目录的 staging 父目录。
+# 固定 owner/group 为 0，避免不同开发者本机 UID/GID 导致发布包元数据不一致。
 function kube::release::create_tarball() {
   kube::build::ensure_tar
 
